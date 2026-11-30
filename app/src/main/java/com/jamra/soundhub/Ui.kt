@@ -363,13 +363,6 @@ fun HomeScreen(onOpen: (String) -> Unit, onScan: () -> Unit) {
             }
         }
 
-        item {
-            Text(
-                "صُنع بواسطة فريق جمرة 🔥",
-                color = C.mute, fontSize = 12.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-            )
-        }
     }
 }
 
