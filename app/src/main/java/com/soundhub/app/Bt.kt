@@ -1,4 +1,4 @@
-package com.jamra.soundhub
+package com.soundhub.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -12,8 +12,10 @@ import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.os.ParcelUuid
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -50,6 +52,19 @@ object Bt {
     /** عنوان السماعة/السبيكر اللي الصوت طالع عليه هلأ. */
     private val _activeAudio = MutableStateFlow<String?>(null)
     val activeAudio: StateFlow<String?> = _activeAudio.asStateFlow()
+
+    /** شحن كل فردة والعلبة، مربوط بعنوان السماعة الكلاسيكي. */
+    private val _buds = MutableStateFlow<Map<String, BudsBattery>>(emptyMap())
+    val buds: StateFlow<Map<String, BudsBattery>> = _buds.asStateFlow()
+
+    /** مختبر البطارية: الإعلانات الخام القريبة (عشان نضيف دعم سماعات جديدة). */
+    data class Advert(val address: String, val name: String?, val rssi: Int, val data: String, val time: Long)
+    private val _adverts = MutableStateFlow<Map<String, Advert>>(emptyMap())
+    val adverts: StateFlow<Map<String, Advert>> = _adverts.asStateFlow()
+    private val _capturing = MutableStateFlow(false)
+    val capturing: StateFlow<Boolean> = _capturing.asStateFlow()
+
+    private val FAST_PAIR = ParcelUuid.fromString("0000fe2c-0000-1000-8000-00805f9b34fb")
 
     private val aclConnected = mutableSetOf<String>()
     private var a2dp: BluetoothA2dp? = null
@@ -198,6 +213,14 @@ object Bt {
             }
             m
         }
+        for (d in _devices.value.values) {
+            if (d.connected) {
+                Usage.start(d.address)
+                d.battery?.let { BatteryLog.add(d.address, it) }
+            } else {
+                Usage.end(d.address)
+            }
+        }
         updateActiveAudio()
     }
 
@@ -220,6 +243,7 @@ object Bt {
                 BluetoothDevice.ACTION_ACL_CONNECTED -> d?.let {
                     aclConnected += it.address
                     Profiles.markConnected(it.address)
+                    Usage.start(it.address)
                     put(build(_devices.value[it.address], it, connected = true))
                     updateActiveAudio()
                     // الخدمات (UUIDs) والبطارية بتوصل بعد الاتصال بشوي
@@ -227,6 +251,8 @@ object Bt {
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> d?.let {
                     aclConnected -= it.address
+                    Usage.end(it.address)
+                    _buds.update { m -> m - it.address }
                     put(build(_devices.value[it.address], it, connected = false))
                     updateActiveAudio()
                 }
@@ -235,7 +261,9 @@ object Bt {
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     _enabled.value = adapter?.isEnabled == true
                     if (!_enabled.value) {
+                        aclConnected.forEach { a -> Usage.end(a) }
                         aclConnected.clear()
+                        _buds.value = emptyMap()
                         _devices.update { m -> m.mapValues { it.value.copy(connected = false, battery = null) } }
                         _activeAudio.value = null
                     } else {
@@ -247,7 +275,10 @@ object Bt {
                 BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> main.postDelayed({ refresh() }, 600)
                 ACTION_BATTERY -> d?.let {
                     val lvl = i.getIntExtra(EXTRA_BATTERY, -1)
-                    if (lvl in 0..100) _devices.value[it.address]?.let { old -> put(old.copy(battery = lvl)) }
+                    if (lvl in 0..100) {
+                        _devices.value[it.address]?.let { old -> put(old.copy(battery = lvl)) }
+                        BatteryLog.add(it.address, lvl)
+                    }
                 }
             }
         }
@@ -260,7 +291,89 @@ object Bt {
             val m = rec?.manufacturerSpecificData
             val mfr = if (m != null && m.size() > 0) m.keyAt(0) else null
             put(build(_devices.value[r.device.address], r.device, rssi = r.rssi, mfr = mfr, advName = rec?.deviceName))
+            handleAdvert(r)
         }
+    }
+
+    // ------------------------------------------------------------------ بطارية كل فردة (إعلانات BLE)
+    private val budsCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, r: ScanResult) = handleAdvert(r)
+        override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach { handleAdvert(it) }
+    }
+    private var budsWatching = false
+
+    private fun handleAdvert(r: ScanResult) {
+        val rec = r.scanRecord ?: return
+        if (_capturing.value) {
+            val parts = ArrayList<String>()
+            rec.manufacturerSpecificData?.let { m ->
+                for (k in 0 until m.size()) parts += "MFR 0x%04X: %s".format(m.keyAt(k), hex(m.valueAt(k)))
+            }
+            rec.serviceData?.forEach { (u, v) -> parts += "SVC ${shortUuid(u.uuid.toString())}: ${hex(v)}" }
+            if (parts.isNotEmpty()) {
+                val a = Advert(r.device.address, rec.deviceName, r.rssi, parts.joinToString("\n"), System.currentTimeMillis())
+                _adverts.update { it + (a.address to a) }
+            }
+        }
+        rec.getManufacturerSpecificData(0x004C)?.let { BudsDecoder.fromApple(it) }?.let { assignBuds(it, r.rssi, apple = true) }
+        rec.getServiceData(FAST_PAIR)?.let { BudsDecoder.fromFastPair(it) }?.let { assignBuds(it, r.rssi, apple = false) }
+    }
+
+    private fun hex(b: ByteArray?): String = b?.joinToString(" ") { "%02X".format(it) } ?: ""
+
+    /** الإعلان جاي من عنوان BLE عشوائي، فبنربطه بالسماعة المتصلة (الأقرب منطقياً). */
+    private fun assignBuds(b: BudsBattery, rssi: Int, apple: Boolean) {
+        if (rssi < -78) return
+        val connected = _devices.value.values.filter { it.connected && it.kind == Kind.HEADPHONES }
+        if (connected.isEmpty()) return
+        val appleLike = connected.filter { it.name.lowercase().let { n -> "airpods" in n || "beats" in n } }
+        val target = when {
+            apple && appleLike.isNotEmpty() -> appleLike.first()
+            apple -> return
+            else -> connected.firstOrNull { it.address == _activeAudio.value } ?: connected.first()
+        }
+        _buds.update { it + (target.address to b) }
+        if (target.battery == null) b.average?.let { avg -> BatteryLog.add(target.address, avg) }
+    }
+
+    /** مراقبة خفيفة (Low power) لإعلانات البطارية — بتشتغل بس لما تكون سماعة متصلة. */
+    fun setBudsWatch(on: Boolean) {
+        if (on == budsWatching || !hasScanPerm()) return
+        val scanner = try { adapter?.bluetoothLeScanner } catch (_: Throwable) { null } ?: return
+        try {
+            if (on) {
+                val filters = listOf(
+                    ScanFilter.Builder().setManufacturerData(0x004C, ByteArray(0)).build(),
+                    ScanFilter.Builder().setServiceData(FAST_PAIR, ByteArray(0)).build(),
+                )
+                scanner.startScan(filters, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build(), budsCallback)
+            } else {
+                scanner.stopScan(budsCallback)
+            }
+            budsWatching = on
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** مختبر البطارية: التقاط كل الإعلانات القريبة لمدة 20 ثانية. */
+    fun captureAdverts() {
+        val scanner = try { adapter?.bluetoothLeScanner } catch (_: Throwable) { null } ?: return
+        _adverts.value = emptyMap()
+        _capturing.value = true
+        try {
+            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), captureCallback)
+        } catch (_: Throwable) {
+            _capturing.value = false
+            return
+        }
+        main.postDelayed({
+            try { scanner.stopScan(captureCallback) } catch (_: Throwable) {}
+            _capturing.value = false
+        }, 20_000)
+    }
+
+    private val captureCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, r: ScanResult) = handleAdvert(r)
     }
 
     private val stopRunnable = Runnable { stopScan() }

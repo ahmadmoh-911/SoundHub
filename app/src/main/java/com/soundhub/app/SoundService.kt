@@ -1,4 +1,4 @@
-package com.jamra.soundhub
+package com.soundhub.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -79,6 +79,20 @@ class SoundService : Service() {
         scope.launch {
             combine(Bt.activeAudio, Profiles.version) { a, _ -> a }.collect { applyFor(it) }
         }
+        // مراقبة بطارية كل فردة لما تكون سماعة أذن متصلة
+        scope.launch {
+            Bt.devices.collect { m ->
+                Bt.setBudsWatch(m.values.any { it.connected && it.kind == Kind.HEADPHONES })
+            }
+        }
+        // كل دقيقة: نبضة للجلسات المفتوحة + عيّنة بطارية
+        scope.launch {
+            while (true) {
+                delay(60_000)
+                Bt.refresh()
+                Usage.heartbeat(Bt.devices.value.values.filter { it.connected }.map { it.address })
+            }
+        }
         // مستوى الصوت التلقائي — مرة وحدة عند الاتصال
         scope.launch {
             Bt.activeAudio.collect { addr ->
@@ -137,6 +151,7 @@ class SoundService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        Bt.setBudsWatch(false)
         if (registered) runCatching { unregisterReceiver(sessions) }
         SoundEngine.stop()
         super.onDestroy()

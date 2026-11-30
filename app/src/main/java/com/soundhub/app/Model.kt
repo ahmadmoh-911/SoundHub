@@ -1,4 +1,4 @@
-package com.jamra.soundhub
+package com.soundhub.app
 
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice

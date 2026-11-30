@@ -1,4 +1,4 @@
-package com.jamra.soundhub
+package com.soundhub.app
 
 import android.content.Intent
 import android.os.Bundle
