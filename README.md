@@ -1,5 +1,9 @@
 # 🎧 مركز الصوت — SoundHub
 
+![](preview.jpg)
+
+**[نزّل التطبيق (APK)](https://github.com/ahmadmoh-911/SoundHub/releases/latest/download/SoundHub.apk)** · أندرويد 8 أو أحدث
+
 تطبيق أندرويد بيجمع كل أجهزة البلوتوث تبعتك بمكان واحد، وبيعطي كل سماعة أو سبيكر بروفايل صوت خاص فيه.
 
 ## شو بيعمل
