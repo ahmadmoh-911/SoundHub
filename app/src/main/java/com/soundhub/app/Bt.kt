@@ -193,6 +193,14 @@ object Bt {
 
     private fun put(d: DevInfo) = _devices.update { it + (d.address to d) }
 
+    /** بس لتصوير الشاشات: أجهزة تجريبية بدل البلوتوث الحقيقي. */
+    fun demo(list: List<DevInfo>, active: String, b: Map<String, BudsBattery>) {
+        _enabled.value = true
+        _devices.value = list.associateBy { it.address }
+        _activeAudio.value = active
+        _buds.value = b
+    }
+
     fun refresh() {
         val ad = adapter ?: return
         _enabled.value = ad.isEnabled
